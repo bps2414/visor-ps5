@@ -1,7 +1,21 @@
-<p align="center"><img src="sce_sys/icon0.png" width="128"/></p>
-<h1 align="center">Visor</h1>
-<p align="center">Seu Meta Quest 2 na TV, direto por um PS5 desbloqueado.<br/>
-<a href="README.md">English</a></p>
+<p align="center"><img src="docs/banner.png" alt="Visor: seu Quest 2 na TV, direto pelo PS5"></p>
+
+<p align="center"><strong>Seu Meta Quest 2 na TV, direto por um PS5 desbloqueado.</strong><br>Sem PC no meio e sem instalar nada no headset.</p>
+
+<p align="center">
+  <a href="https://github.com/bps2414/visor-ps5/releases/latest"><strong>Baixar</strong></a> ·
+  <a href="#instalação">Instalação</a> ·
+  <a href="#controles">Controles</a> ·
+  <a href="#limites">Limites</a> ·
+  <a href="README.md">English</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/bps2414/visor-ps5/releases/latest"><img src="https://img.shields.io/github/v/release/bps2414/visor-ps5?label=release&color=24292f" alt="Última versão"></a>
+  <img src="https://img.shields.io/badge/console-PS5-24292f" alt="PS5">
+  <img src="https://img.shields.io/badge/headset-Quest%202-24292f" alt="Quest 2">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-24292f" alt="Licença GPL-3.0"></a>
+</p>
 
 ![Tela inicial do Visor](docs/home.png)
 
@@ -95,8 +109,6 @@ bash tools/send-elf.sh <ip-do-ps5> dist/visor.elf   # envia para o console
 O log da última execução fica em `/data/visor/visor.log` no console.
 `curl http://<ip-do-ps5>:8744/` abre o app sem pegar no controle.
 
-```
-```
 
 Também há um build de PC para trabalhar sem o console:
 
@@ -108,3 +120,11 @@ bash tools/uishot.sh saida.bmp "down ok"   # renderiza uma tela sem monitor
 ## Licença
 
 GPL-3.0. Componentes de terceiros estão em [NOTICE.md](NOTICE.md).
+
+---
+
+<p align="center">
+  <a href="https://star-history.com/#bps2414/visor-ps5&Date"><img src="https://api.star-history.com/svg?repos=bps2414/visor-ps5&type=Date" alt="Histórico de estrelas" width="560"></a>
+</p>
+
+<p align="center">Se o Visor colocou o seu Quest na TV, uma ★ no repositório ajuda outras pessoas a achá-lo.</p>

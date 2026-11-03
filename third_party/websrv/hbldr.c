@@ -55,6 +55,7 @@ static const char param_json[] = "{\n"
   "  \"attribute\": 1,\n"
   "  \"attribute2\": 0,\n"
   "  \"attribute3\": 4,\n"
+  "  \"applicationDrmType\": \"standard\",\n"
   "  \"titleId\": \"VISR00002\",\n"
   "  \"contentId\": \"IV9999-VISR00002_00-VISORPS500000000\",\n"
   "  \"localizedParameters\": {\n"
@@ -85,6 +86,7 @@ int sceSystemServiceLaunchApp(const char* title_id, char** argv,
 			      app_launch_ctx_t* ctx);
 
 int sceKernelGetAppState(int app_id, int*, int*);
+int sceKernelGetAppInfo(pid_t pid, void* info);
 
 
 static int
@@ -457,4 +459,103 @@ hbldr_launch(const char*cwd, const char* path, int stdio, char** argv,
   free(elf);
 
   return pid;
+}
+
+
+/**
+ * Visor: launch the fake app the same way hbldr_launch() does, without
+ * waiting for it. hbldr_watch() picks it up.
+ **/
+void
+hbldr_start(void) {
+  static char* argv[] = {0};
+  bigapp_launch_thread(argv);
+}
+
+
+/**
+ * Visor: create the fake app under /system_ex/app, like hbldr_launch() does.
+ **/
+int
+hbldr_prepare(void) {
+  if(fakeapp_create_if_missing() &&
+     (remount_system_ex() || fakeapp_create_if_missing())) {
+    perror("fakeapp_create_if_missing");
+    return -1;
+  }
+  return 0;
+}
+
+
+/**
+ * Visor: wait for the fake app to be started by anyone (the home screen
+ * included) and replace it with the given ELF. Only returns on error.
+ **/
+int
+hbldr_watch(const char* cwd, const char* path, int stdio, char** envp) {
+  struct {
+    uint32_t app_id;
+    uint64_t unknown;
+    char title_id[0x50];
+  } info;
+  struct kevent evt = {0};
+  uint8_t* elf;
+  pid_t pid;
+  int kq;
+
+  if((pid=find_pid("SceSysCore.elf")) < 0 || (kq=kqueue()) < 0) {
+    perror("hbldr_watch");
+    return -1;
+  }
+
+  EV_SET(&evt, pid, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_CLEAR,
+	 NOTE_FORK | NOTE_TRACK, 0, 0);
+  if(kevent(kq, &evt, 1, 0, 0, 0) < 0) {
+    perror("kevent");
+    close(kq);
+    return -1;
+  }
+
+  while(kevent(kq, 0, 0, &evt, 1, 0) > 0) {
+    if(!(evt.fflags & NOTE_CHILD)) {
+      continue;
+    }
+
+    // Attach right away, like bigapp_launch() does: attaching a few
+    // milliseconds later fails with ECHILD. The process is stopped while we
+    // look at its title, and anything that is not ours is released at once.
+    pid = evt.ident;
+    if(pt_attach(pid)) {
+      continue;
+    }
+    memset(&info, 0, sizeof(info));
+    for(int i=0; i<10 && (sceKernelGetAppInfo(pid, &info) || !info.title_id[0]); i++) {
+      usleep(5000);
+    }
+    if(strncmp(info.title_id, "VISR00002", 9)) {
+      pt_detach(pid, 0);
+      printf("[visor] ignorado: pid %d, titulo '%.9s'\n", pid, info.title_id);
+      continue;
+    }
+    if(pt_follow_exec(pid) < 0 || pt_continue(pid, SIGCONT) < 0 ||
+       pt_await_exec(pid)) {
+      perror("pt_await_exec");
+      pt_detach(pid, SIGKILL);
+      continue;
+    }
+    if(!(elf=fs_readfile(path, 0))) {
+      perror(path);
+      pt_detach(pid, SIGKILL);
+      continue;
+    }
+    if(bigapp_replace(pid, elf, path, stdio, cwd, envp) < 0) {
+      pt_detach(pid, SIGKILL);
+      pid = -1;
+    }
+    free(elf);
+    printf("[visor] app iniciado, pid %d\n", pid);
+  }
+
+  close(kq);
+  return -1;
 }

@@ -1,13 +1,14 @@
 /* visor.elf: o payload que o usuario manda para o PS5. Fica residente e
  *   1. extrai o app e os arquivos dele (embutidos aqui) em /data/visor;
- *   2. cria o atalho "Visor" na tela inicial;
- *   3. abre o app quando o atalho e clicado.
+ *   2. registra o titulo "Visor" na tela inicial, como um jogo;
+ *   3. quando o sistema inicia esse titulo, troca o processo pelo app.
  *
- * O atalho e um "app web": o sistema abre o navegador na deeplinkUri, que
- * aponta para o servidor HTTP minimo daqui. Ao receber o pedido, lancamos o
- * app com o loader do websrv (third_party/websrv). */
+ * O titulo e o "fake app" do loader do websrv (third_party/websrv): uma pasta
+ * em /system_ex/app com um eboot da Sony. O que aparece na tela inicial e o
+ * registro dele em /user/app, no mesmo formato que o Shadow Mount usa. */
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -27,13 +28,15 @@
 
 #define DIR "/data/visor"
 #define PORT 8744
-#define TILE_ID "VISR00001" /* o atalho; o app em si roda como VISR00002 */
-#define TILE_DIR "/user/app/" TILE_ID
+#define TITLE_ID "VISR00002" /* o mesmo de third_party/websrv/hbldr.c */
+#define TILE_DIR "/user/app/" TITLE_ID
+#define OLD_TILE "VISR00001" /* atalho web das versoes 0.2.x */
 
 int sceUserServiceInitialize(void*);
 int sceAppInstUtilInitialize(void);
 int sceAppInstUtilTerminate(void);
 int sceAppInstUtilAppInstallAll(void*);
+int sceAppInstUtilAppUnInstall(const char* title_id);
 int sceKernelSendNotificationRequest(int, void*, size_t, int);
 
 /* Os caminhos sao relativos a raiz do repo e a pasta de build (-I no CMake). */
@@ -59,7 +62,7 @@ static int write_file(const char* path, const uint8_t* from, const uint8_t* to) 
   return ok ? 0 : -1;
 }
 
-/* Usada pelo loader do websrv. */
+/* Usada tambem pelo loader do websrv. */
 uint8_t* fs_readfile(const char* path, size_t* size) {
   struct stat st;
   uint8_t* buf = 0;
@@ -96,59 +99,54 @@ static int extract(void) {
          write_file(DIR "/fonts/LatoLatin-Bold.ttf", e_fontb, e_fontb_end);
 }
 
-/* Mesma tecnica do ftpsrv e do ps5-payload-manager: escrever
- * /user/app/<TITLE>/sce_sys e registrar o titulo. */
+/* Registra o titulo na tela inicial: /user/app/<TITLE>/sce_sys com o mesmo
+ * param.json do fake app. applicationDrmType "standard" e o que evita o
+ * cadeado no icone. */
 static void install_tile(void) {
-  static const char want[] =
-      "{\n"
-      "  \"titleId\": \"" TILE_ID "\",\n"
-      "  \"applicationCategoryType\": 65536,\n"
-      "  \"deeplinkUri\": \"http://127.0.0.1:8744/\",\n"
-      "  \"localizedParameters\": {\n"
-      "    \"defaultLanguage\": \"en-US\",\n"
-      "    \"en-US\": { \"titleName\": \"Visor\" }\n"
-      "  }\n"
-      "}\n";
-  int (*install_title_dir)(const char*, const char*, void*) = 0;
-  char have[sizeof(want) + 1] = "";
-  uint32_t handle;
-  int err, fd;
+  size_t size = 0, had = 0;
+  uint8_t* want = fs_readfile("/system_ex/app/" TITLE_ID "/sce_sys/param.json", &size);
+  uint8_t* have = fs_readfile(TILE_DIR "/sce_sys/param.json", &had);
+  int same = want && have && size == had && !memcmp(want, have, size);
+  struct stat st;
+  int old = !stat("/user/app/" OLD_TILE, &st), err;
 
-  /* Ja instalado e em dia: nada a fazer. */
-  if ((fd = open(TILE_DIR "/sce_sys/param.json", O_RDONLY)) >= 0) {
-    err = read(fd, have, sizeof(have) - 1);
-    close(fd);
-    if (err == sizeof(want) - 1 && !memcmp(have, want, err)) return;
-  }
-
-  mkdir(TILE_DIR, 0755);
-  mkdir(TILE_DIR "/sce_sys", 0755);
-  if (write_file(TILE_DIR "/sce_sys/icon0.png", e_icon, e_icon_end) ||
-      write_file(TILE_DIR "/sce_sys/param.json", (const uint8_t*)want,
-                 (const uint8_t*)want + sizeof(want) - 1))
-    return;
+  free(have);
+  if (!want || (same && !old)) return free(want); /* nada a fazer */
 
   if ((err = sceAppInstUtilInitialize())) {
     printf("[visor] sceAppInstUtilInitialize: 0x%08x\n", err);
-    return;
+    return free(want);
   }
-  /* Firmwares novos tem uma chamada que registra so um titulo. */
-  if (!kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle))
-    install_title_dir = (void*)kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
-  err = install_title_dir ? install_title_dir(TILE_ID, "/user/app/", 0)
-                          : sceAppInstUtilAppInstallAll(0);
-  printf("[visor] atalho instalado: 0x%08x\n", err);
+  if (old)
+    printf("[visor] atalho antigo removido: 0x%08x\n",
+           sceAppInstUtilAppUnInstall(OLD_TILE));
+  if (!same) {
+    /* Sem isto um registro anterior fica com os dados velhos. */
+    if (had) sceAppInstUtilAppUnInstall(TITLE_ID);
+    mkdir(TILE_DIR, 0755);
+    mkdir(TILE_DIR "/sce_sys", 0755);
+    if (!write_file(TILE_DIR "/sce_sys/icon0.png", e_icon, e_icon_end) &&
+        !write_file(TILE_DIR "/sce_sys/param.json", want, want + size))
+      printf("[visor] icone registrado: 0x%08x\n", sceAppInstUtilAppInstallAll(0));
+  }
   sceAppInstUtilTerminate();
+  free(want);
 }
 
-/* ponytail: o navegador que o atalho abre e uma janela da ShellUI e fica por
- * cima do app ate o usuario apertar Circulo. Matar o app do atalho,
- * sceLncUtilSetAppFocus e sceShellCoreUtilLaunchByUri("psgm:play") nao
- * resolveram; o caminho e um atalho que lance o titulo direto, sem navegador. */
-static void launch(void) {
-  char* argv[] = {DIR "/visor-app.elf", 0};
-  printf("[visor] app iniciado, pid %d\n",
-         hbldr_launch(DIR, argv[0], STDOUT_FILENO, argv, 0));
+/* Servidor HTTP minimo: /quit encerra esta copia (a proxima manda isso ao
+ * subir) e / abre o app sem pegar no controle, para desenvolvimento. */
+static void* serve(void* arg) {
+  int srv = (int)(intptr_t)arg, fd, n;
+  char req[512];
+  while ((fd = accept(srv, 0, 0)) >= 0) {
+    n = recv(fd, req, sizeof(req) - 1, 0);
+    req[n > 0 ? n : 0] = 0;
+    if (!strncmp(req, "GET /quit ", 10)) exit(0);
+    send(fd, "HTTP/1.0 200 OK\r\n\r\n", 19, 0);
+    close(fd);
+    if (!strncmp(req, "GET / ", 6)) hbldr_start();
+  }
+  return 0;
 }
 
 static int local_socket(struct sockaddr_in* sa) {
@@ -161,11 +159,9 @@ static int local_socket(struct sockaddr_in* sa) {
 }
 
 int main(void) {
-  static const char page[] =
-      "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n"
-      "<body style='background:#0b1026'><script>window.close()</script>";
   struct sockaddr_in sa;
-  char req[512];
+  pthread_t thread;
+  char req[16];
   int srv, fd, n;
 
   signal(SIGPIPE, SIG_IGN);
@@ -195,6 +191,10 @@ int main(void) {
     notify("Visor: could not write to " DIR);
     return 1;
   }
+  if (hbldr_prepare()) {
+    notify("Visor: could not set up the app title");
+    return 1;
+  }
   install_tile();
 
   srv = local_socket(&sa);
@@ -208,13 +208,9 @@ int main(void) {
   listen(srv, 4);
   notify("Visor is ready.\nOpen it from the home screen.");
 
-  while ((fd = accept(srv, 0, 0)) >= 0) {
-    n = recv(fd, req, sizeof(req) - 1, 0);
-    req[n > 0 ? n : 0] = 0;
-    if (!strncmp(req, "GET /quit ", 10)) return 0;
-    send(fd, page, sizeof(page) - 1, 0);
-    close(fd);
-    if (!strncmp(req, "GET / ", 6)) launch(); /* ignora favicon e afins */
-  }
-  return 0;
+  pthread_create(&thread, 0, serve, (void*)(intptr_t)srv);
+
+  hbldr_watch(DIR, DIR "/visor-app.elf", STDOUT_FILENO, 0);
+  notify("Visor stopped watching for its icon.\nSend visor.elf again.");
+  return 1;
 }

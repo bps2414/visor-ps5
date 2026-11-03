@@ -22,3 +22,8 @@ along with this program; see the file COPYING. If not, see
 pid_t hbldr_launch(const char* cwd, const char* path, int stdio, char** argv,
 		   char** envp);
 
+/* Visor additions, see README.md. */
+int hbldr_prepare(void);
+void hbldr_start(void);
+int hbldr_watch(const char* cwd, const char* path, int stdio, char** envp);
+

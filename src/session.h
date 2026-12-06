@@ -1,20 +1,21 @@
-// Uma transmissao: conecta no Quest por ADB, sobe o scrcpy-server, decodifica
-// o video numa thread propria e entrega o frame mais novo para o SDL.
+// Uma transmissao: conecta no Quest por ADB (TCP ou TLS), sobe o scrcpy-server,
+// decodifica o video numa thread propria e entrega o frame mais novo para o SDL.
 #pragma once
 
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
+
+#include "adb.h"
 
 struct SDL_Renderer;
 struct SDL_Texture;
 struct AVFrame;
-struct adb;
 
 struct StreamSettings {
   std::string host;
+  int port = 5555;
   int max_size = 1600;   // maior lado do video, em pixels
   int bitrate_mbps = 16;
   int fps = 60;
@@ -35,6 +36,12 @@ public:
     float fps = 0, mbps = 0;
   };
 
+  struct DeviceInfo {
+    std::string model;
+    std::string serial;
+    bool tls = false;
+  };
+
   ~Session();
 
   // 'dir' e a pasta do app: tem o scrcpy-server e guarda a chave ADB.
@@ -43,7 +50,9 @@ public:
 
   State state() const { return state_; }
   std::string error();
+  adb_err_code_t error_code();
   Stats stats();
+  DeviceInfo device_info();
 
   // Thread principal: desenha o frame mais novo centralizado em w x h.
   // Retorna false enquanto nao ha imagem.
@@ -60,13 +69,12 @@ private:
   std::mutex mutex_;       // protege tudo abaixo
   adb* adb_ = nullptr;
   std::string error_;
+  adb_err_code_t error_code_ = ADB_ERR_NONE;
   Stats stats_;
+  DeviceInfo device_info_;
   AVFrame* latest_ = nullptr;
   bool fresh_ = false;
 
   SDL_Texture* texture_ = nullptr; // so a thread principal
   int tex_w_ = 0, tex_h_ = 0;
 };
-
-// IPs da rede local com a porta do ADB (5555) aberta. Bloqueia ~1 s.
-std::vector<std::string> ScanForHeadsets();

@@ -28,6 +28,8 @@ static int ScriptedKey(const std::string& name) {
   if (name == "ok") return Rml::Input::KI_RETURN;
   if (name == "back") return Rml::Input::KI_ESCAPE;
   if (name == "options") return Rml::Input::KI_APPS;
+  if (name == "square") return Rml::Input::KI_TAB;
+  if (name == "triangle") return Rml::Input::KI_DELETE;
   if (name == "l1") return Rml::Input::KI_PRIOR;
   if (name == "r1") return Rml::Input::KI_NEXT;
   return Rml::Input::KI_UNKNOWN; // qualquer outra palavra so espera

@@ -133,15 +133,139 @@ static void install_tile(void) {
   free(want);
 }
 
-/* Servidor HTTP minimo: /quit encerra esta copia (a proxima manda isso ao
- * subir) e / abre o app sem pegar no controle, para desenvolvimento. */
+/* ---- Registro remoto de headset (usado pelo script tools/visor-prep) --- */
+
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static void url_decode(const char* src, size_t slen, char* dst, size_t dcap) {
+  size_t i = 0, o = 0;
+  while (i < slen && o + 1 < dcap) {
+    char c = src[i++];
+    if (c == '+') {
+      c = ' ';
+    } else if (c == '%' && i + 1 < slen) {
+      int hi = hex_val(src[i]), lo = hex_val(src[i + 1]);
+      if (hi >= 0 && lo >= 0) {
+        c = (char)((hi << 4) | lo);
+        i += 2;
+      }
+    }
+    if (c == '|' || c == '\r' || c == '\n') continue;
+    dst[o++] = c;
+  }
+  dst[o] = 0;
+}
+
+static int query_param(const char* query, const char* key, char* out, size_t cap) {
+  size_t klen = strlen(key);
+  const char* p = query;
+  out[0] = 0;
+  while (p && *p) {
+    const char* amp = strchr(p, '&');
+    size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+    if (seg > klen && !strncmp(p, key, klen) && p[klen] == '=') {
+      url_decode(p + klen + 1, seg - klen - 1, out, cap);
+      return 1;
+    }
+    p = amp ? amp + 1 : 0;
+  }
+  return 0;
+}
+
+static int valid_ipv4(const char* host) {
+  struct in_addr ia;
+  return host && host[0] && inet_pton(AF_INET, host, &ia) == 1;
+}
+
+/* Grava/atualiza o headset no topo de /data/visor/headsets.conf. */
+static int register_headset(const char* query) {
+  char host[64], port_s[16], tls_s[8], name[96], serial[96];
+  if (!query_param(query, "host", host, sizeof(host)) || !valid_ipv4(host))
+    return -1;
+  int port = 5555;
+  if (query_param(query, "port", port_s, sizeof(port_s))) {
+    int p = atoi(port_s);
+    if (p >= 1 && p <= 65535) port = p;
+  }
+  int tls = 0;
+  if (query_param(query, "tls", tls_s, sizeof(tls_s))) tls = atoi(tls_s) != 0;
+  if (!query_param(query, "name", name, sizeof(name)) || !name[0])
+    strncpy(name, "Quest", sizeof(name) - 1);
+  query_param(query, "serial", serial, sizeof(serial));
+
+  char kept[7][512];
+  int kept_n = 0;
+  FILE* in = fopen(DIR "/headsets.conf", "r");
+  if (in) {
+    char line[512];
+    while (kept_n < 7 && fgets(line, sizeof(line), in)) {
+      size_t len = strlen(line);
+      while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        line[--len] = 0;
+      if (!len || line[0] == '#') continue;
+      /* Remove duplicata pelo mesmo IP ou mesmo serial. */
+      char* bar = strchr(line, '|');
+      int same_host = bar && (size_t)(bar - line) == strlen(host) &&
+                      !strncmp(line, host, (size_t)(bar - line));
+      int same_serial = serial[0] && strstr(line, serial) != 0;
+      if (same_host || same_serial) continue;
+      strncpy(kept[kept_n], line, sizeof(kept[kept_n]) - 1);
+      kept[kept_n][sizeof(kept[kept_n]) - 1] = 0;
+      kept_n++;
+    }
+    fclose(in);
+  }
+
+  FILE* out = fopen(DIR "/headsets.conf", "w");
+  if (!out) return -1;
+  fprintf(out, "%s|%d|%d|%s|%s|\n", host, port, tls, name, serial);
+  for (int i = 0; i < kept_n; i++) fprintf(out, "%s\n", kept[i]);
+  fclose(out);
+
+  char msg[256];
+  snprintf(msg, sizeof(msg), "Visor: %s pronto em %s:%d", name, host, port);
+  notify(msg);
+  printf("[visor] headset registrado via HTTP: %s (%s:%d)\n", name, host, port);
+  return 0;
+}
+
+/* Servidor HTTP minimo:
+ *   /quit        encerra esta copia (a proxima manda isso ao subir)
+ *   /status      responde "visor-ok" (usado pelo visor-prep para achar o PS5)
+ *   /register?.. salva um headset vinculado em /data/visor/headsets.conf
+ *   /            abre o app na TV */
 static void* serve(void* arg) {
   int srv = (int)(intptr_t)arg, fd, n;
-  char req[512];
+  char req[1024];
   while ((fd = accept(srv, 0, 0)) >= 0) {
     n = recv(fd, req, sizeof(req) - 1, 0);
     req[n > 0 ? n : 0] = 0;
     if (!strncmp(req, "GET /quit ", 10)) exit(0);
+    if (!strncmp(req, "GET /status ", 12)) {
+      const char* resp = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nvisor-ok\n";
+      send(fd, resp, strlen(resp), 0);
+      close(fd);
+      continue;
+    }
+    if (!strncmp(req, "GET /register?", 14)) {
+      char* q = req + 14;
+      char* sp = strchr(q, ' ');
+      if (sp) *sp = 0;
+      if (register_headset(q) == 0) {
+        const char* resp = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nregistered\n";
+        send(fd, resp, strlen(resp), 0);
+      } else {
+        const char* resp = "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\n\r\ninvalid\n";
+        send(fd, resp, strlen(resp), 0);
+      }
+      close(fd);
+      continue;
+    }
     send(fd, "HTTP/1.0 200 OK\r\n\r\n", 19, 0);
     close(fd);
     if (!strncmp(req, "GET / ", 6)) hbldr_start();

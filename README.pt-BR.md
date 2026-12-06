@@ -22,7 +22,10 @@
 O Visor é um homebrew de PS5 que espelha o Quest 2 na TV. O PS5 fala com o
 headset direto pelo Wi-Fi: sem PC no meio e sem instalar nada no Quest.
 
-- Acha os headsets da rede sozinho
+- Acha headsets na rede sozinho (porta 5555, portas customizadas e mDNS / Auto-ADB com TLS)
+- Vincula e salva seus headsets com nome e status (e opção de conexão automática ao abrir)
+- Permite digitar IP e porta livremente pelo controle
+- Script de PC (`tools/visor-prep.bat` / `.ps1` / `.sh`) para preparar o Quest via USB em 1 clique e já cadastrá-lo no PS5
 - Um olho só, recortado em 16:9, em vez da imagem dupla crua
 - Presets de qualidade (resolução, bitrate, fps) ou valores manuais, H.264 ou H.265
 - Enquadramento ao vivo pelo direcional enquanto assiste
@@ -33,12 +36,10 @@ headset direto pelo Wi-Fi: sem PC no meio e sem instalar nada no Quest.
 
 - PS5 desbloqueado com um carregador de ELF na porta 9021 (todo jailbreak atual
   tem). Mais nada: sem websrv, sem Homebrew Launcher.
-- Quest 2 em modo desenvolvedor com ADB por Wi-Fi ligado. Isso pede cabo USB e
-  um computador uma vez a cada reinício do headset:
-
-  ```
-  adb tcpip 5555
-  ```
+- Quest 2 em modo desenvolvedor com ADB por Wi-Fi ligado. Você pode usar:
+  - **Um app de Auto-ADB / Depuração sem fio** no headset (o Visor encontra via mDNS ou pela porta escolhida), **ou**
+  - **O script pronto de PC** (`tools/visor-prep.bat` no Windows ou `bash tools/visor-prep.sh` no Linux/macOS): conecte o Quest via USB e rode o script — ele acha o `adb` (ou baixa se faltar), ativa a porta `5555`, testa na rede e já cadastra o headset no Visor do PS5.
+  - Ou manualmente: `adb tcpip 5555`.
 
 - PS5 e headset na mesma rede.
 
@@ -67,6 +68,8 @@ USB. Marque "Sempre permitir".
 | Tela | Botão | Ação |
 | --- | --- | --- |
 | Menus | Direcional / X / Círculo | Mover / selecionar / voltar |
+| Início | Quadrado (em headset salvo) | Editar IP/porta ou esquecer vínculo |
+| IP e porta | Triângulo | Voltar porta para 5555 |
 | Assistindo | Options | Mostra ou esconde os números e as dicas |
 | Assistindo | Direcional | Reenquadra a imagem |
 | Assistindo | L1 / R1 | Afasta / aproxima o zoom |
@@ -87,10 +90,11 @@ feito no headset.
 
 ## Como funciona
 
-O Visor leva um cliente ADB próprio. Ele conecta no headset pela porta 5555,
-envia o servidor do [scrcpy](https://github.com/Genymobile/scrcpy), inicia com
-o recorte e a qualidade escolhidos e decodifica o vídeo com FFmpeg numa textura
-SDL2. A interface é RmlUi.
+O Visor leva um cliente ADB próprio (TCP plano e TLS 1.3 via `A_STLS`) com
+descoberta híbrida (mDNS + porta salva + varredura 5555). Ele conecta no
+headset, envia o servidor do [scrcpy](https://github.com/Genymobile/scrcpy),
+inicia com o recorte e a qualidade escolhidos e decodifica o vídeo com FFmpeg
+numa textura SDL2. A interface é RmlUi.
 
 O app é aberto como um aplicativo normal do PS5 pelo carregador de homebrew do
 [websrv](https://github.com/ps5-payload-dev/websrv), embutido no `visor.elf`.

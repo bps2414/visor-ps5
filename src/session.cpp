@@ -4,13 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
-
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <vector>
 
 #include <SDL.h>
 
@@ -18,8 +12,6 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
 }
-
-#include "adb.h"
 
 // O protocolo do scrcpy muda a cada versao: o jar em assets/ e este numero
 // andam sempre juntos.
@@ -92,9 +84,19 @@ std::string Session::error() {
   return error_;
 }
 
+adb_err_code_t Session::error_code() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return error_code_;
+}
+
 Session::Stats Session::stats() {
   std::lock_guard<std::mutex> lock(mutex_);
   return stats_;
+}
+
+Session::DeviceInfo Session::device_info() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return device_info_;
 }
 
 void Session::Run(StreamSettings settings, std::string dir) {
@@ -103,11 +105,16 @@ void Session::Run(StreamSettings settings, std::string dir) {
     std::lock_guard<std::mutex> lock(mutex_);
     adb_ = a;
     error_.clear();
+    error_code_ = ADB_ERR_NONE;
+    device_info_ = DeviceInfo();
   }
   bool ok = Stream(settings, dir);
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!ok) error_ = adb_error(a);
+    if (!ok) {
+      error_ = adb_error(a);
+      error_code_ = adb_error_code(a);
+    }
     if (!ok && error_.empty()) error_ = "o servidor de video nao iniciou no headset";
     adb_ = nullptr;
   }
@@ -120,11 +127,32 @@ bool Session::Stream(const StreamSettings& settings, const std::string& dir) {
   auto on_wait_auth = [](void* self) {
     static_cast<Session*>(self)->state_ = State::WaitingAuth;
   };
-  if (adb_connect(a, settings.host.c_str(), 5555, (dir + "/adbkey").c_str(),
+  int port = settings.port > 0 ? settings.port : 5555;
+  if (adb_connect(a, settings.host.c_str(), port, (dir + "/adbkey").c_str(),
                   on_wait_auth, this))
     return false;
 
   state_ = State::Starting;
+
+  // Identifica modelo e serial do aparelho para vincular e reconhecer depois.
+  DeviceInfo info;
+  info.tls = adb_used_tls(a) != 0;
+  info.model = adb_device_model(a);
+  char prop[96] = {};
+  if (info.model.empty() &&
+      adb_shell_line(a, "getprop ro.product.model", prop, sizeof(prop)) == 0 &&
+      prop[0]) {
+    info.model = prop;
+  }
+  prop[0] = 0;
+  if (adb_shell_line(a, "getprop ro.serialno", prop, sizeof(prop)) == 0 && prop[0]) {
+    info.serial = prop;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    device_info_ = info;
+  }
+
   if (adb_push(a, (dir + "/assets/scrcpy-server").c_str(), REMOTE_JAR))
     return false;
 
@@ -260,57 +288,4 @@ bool Session::Render(SDL_Renderer* renderer, int w, int h) {
   dst.y = (h - dst.h) / 2;
   SDL_RenderCopy(renderer, texture_, nullptr, &dst);
   return true;
-}
-
-std::vector<std::string> ScanForHeadsets() {
-  std::vector<std::string> found;
-
-  // O IP local sai de um socket UDP "conectado": nada e enviado.
-  sockaddr_in probe{}, self{};
-  socklen_t len = sizeof(self);
-  probe.sin_family = AF_INET;
-  probe.sin_port = htons(53);
-  inet_pton(AF_INET, "8.8.8.8", &probe.sin_addr);
-  int udp = socket(AF_INET, SOCK_DGRAM, 0);
-  bool have_ip = !connect(udp, (sockaddr*)&probe, sizeof(probe)) &&
-                 !getsockname(udp, (sockaddr*)&self, &len);
-  close(udp);
-  if (!have_ip) return found;
-
-  // ponytail: assume mascara /24, que e o caso de rede domestica.
-  uint32_t base = ntohl(self.sin_addr.s_addr) & 0xffffff00;
-  pollfd fds[254];
-  for (int i = 0; i < 254; i++) {
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(5555);
-    sa.sin_addr.s_addr = htonl(base | uint32_t(i + 1));
-    fds[i].fd = socket(AF_INET, SOCK_STREAM, 0);
-    fds[i].events = POLLOUT;
-    fds[i].revents = 0;
-    fcntl(fds[i].fd, F_SETFL, fcntl(fds[i].fd, F_GETFL) | O_NONBLOCK);
-    connect(fds[i].fd, (sockaddr*)&sa, sizeof(sa));
-  }
-  // Quem responde em 5555 termina o connect dentro da janela; os outros nao.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
-  for (;;) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now()).count();
-    if (left <= 0) break;
-    poll(fds, 254, int(left));
-    SDL_Delay(20);
-  }
-  for (int i = 0; i < 254; i++) {
-    int err = 1;
-    socklen_t errlen = sizeof(err);
-    if ((fds[i].revents & POLLOUT) && !(fds[i].revents & (POLLERR | POLLHUP)) &&
-        !getsockopt(fds[i].fd, SOL_SOCKET, SO_ERROR, &err, &errlen) && !err &&
-        (base | uint32_t(i + 1)) != ntohl(self.sin_addr.s_addr)) {
-      in_addr ia;
-      ia.s_addr = htonl(base | uint32_t(i + 1));
-      found.push_back(inet_ntoa(ia));
-    }
-    close(fds[i].fd);
-  }
-  return found;
 }

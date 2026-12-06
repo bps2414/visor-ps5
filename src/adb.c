@@ -18,9 +18,12 @@
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #define A_CNXN 0x4e584e43
 #define A_AUTH 0x48545541
@@ -28,8 +31,10 @@
 #define A_OKAY 0x59414b4f
 #define A_CLSE 0x45534c43
 #define A_WRTE 0x45545257
+#define A_STLS 0x534c5453
 
 #define A_VERSION 0x01000000
+#define A_STLS_VERSION 0x01000000
 #define MAX_PAYLOAD (256 * 1024)
 
 #define AUTH_TOKEN 1
@@ -55,21 +60,30 @@ typedef struct {
 
 struct adb {
   int fd;
+  SSL_CTX* ssl_ctx;
+  SSL* ssl;
+  int used_tls;
   uint32_t max_payload;
   uint32_t next_local;
   stream_t streams[MAX_STREAMS];
   uint8_t* payload;
+  adb_err_code_t err_code;
   char err[256];
+  char model[96];
 };
 
-static void set_err(adb_t* a, const char* fmt, ...) {
+static void set_err(adb_t* a, adb_err_code_t code, const char* fmt, ...) {
   va_list ap;
+  a->err_code = code;
   va_start(ap, fmt);
   vsnprintf(a->err, sizeof(a->err), fmt, ap);
   va_end(ap);
 }
 
 const char* adb_error(const adb_t* a) { return a->err; }
+adb_err_code_t adb_error_code(const adb_t* a) { return a->err_code; }
+int adb_used_tls(const adb_t* a) { return a->used_tls; }
+const char* adb_device_model(const adb_t* a) { return a->model; }
 
 adb_t* adb_new(void) {
   adb_t* a = calloc(1, sizeof(*a));
@@ -85,20 +99,62 @@ void adb_abort(adb_t* a) {
 
 void adb_free(adb_t* a) {
   if (!a) return;
+  if (a->ssl) {
+    SSL_free(a->ssl);
+    a->ssl = 0;
+  }
+  if (a->ssl_ctx) {
+    SSL_CTX_free(a->ssl_ctx);
+    a->ssl_ctx = 0;
+  }
   if (a->fd >= 0) close(a->fd);
   for (int i = 0; i < MAX_STREAMS; i++) free(a->streams[i].buf);
   free(a->payload);
   free(a);
 }
 
+static int is_tls_cert_rejected(unsigned long ossl) {
+  if (!ossl) return 0;
+  int r = ERR_GET_REASON(ossl);
+  if (r == SSL_R_TLSV1_ALERT_UNKNOWN_CA ||
+      r == SSL_R_SSLV3_ALERT_BAD_CERTIFICATE ||
+      r == SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE)
+    return 1;
+#ifdef SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED
+  if (r == SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED) return 1;
+#endif
+#ifdef SSL_R_TLSV1_ALERT_CERTIFICATE_UNKNOWN
+  if (r == SSL_R_TLSV1_ALERT_CERTIFICATE_UNKNOWN) return 1;
+#endif
+  return 0;
+}
+
 static int io_full(adb_t* a, void* buf, size_t len, int writing) {
   uint8_t* p = buf;
   while (len) {
-    ssize_t n = writing ? send(a->fd, p, len, 0) : recv(a->fd, p, len, 0);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) {
-      set_err(a, "conexao perdida");
-      return -1;
+    ssize_t n;
+    if (a->ssl) {
+      int chunk = len > 65536 ? 65536 : (int)len;
+      n = writing ? SSL_write(a->ssl, p, chunk) : SSL_read(a->ssl, p, chunk);
+      if (n <= 0) {
+        int ssl_err = SSL_get_error(a->ssl, (int)n);
+        if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE)
+          continue;
+        if (ssl_err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        if (is_tls_cert_rejected(ERR_get_error())) {
+          set_err(a, ADB_ERR_TLS_UNPAIRED, "chave TLS recusada pelo headset");
+        } else {
+          set_err(a, ADB_ERR_DISCONNECTED, "conexao perdida");
+        }
+        return -1;
+      }
+    } else {
+      n = writing ? send(a->fd, p, len, 0) : recv(a->fd, p, len, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        set_err(a, ADB_ERR_DISCONNECTED, "conexao perdida");
+        return -1;
+      }
     }
     p += n;
     len -= (size_t)n;
@@ -118,7 +174,7 @@ static int send_msg(adb_t* a, uint32_t cmd, uint32_t arg0, uint32_t arg1,
 static int recv_msg(adb_t* a, msg_t* m) {
   if (io_full(a, m, sizeof(*m), 0)) return -1;
   if (m->magic != (m->cmd ^ 0xffffffff) || m->len > MAX_PAYLOAD) {
-    set_err(a, "resposta ADB invalida");
+    set_err(a, ADB_ERR_PROTOCOL, "resposta ADB invalida");
     return -1;
   }
   return m->len ? io_full(a, a->payload, m->len, 0) : 0;
@@ -157,7 +213,7 @@ static int pump(adb_t* a) {
   return 0;
 }
 
-/* ---- Autenticacao ------------------------------------------------------ */
+/* ---- Autenticacao (RSA + TLS 1.3 mTLS) --------------------------------- */
 
 static EVP_PKEY* load_or_create_key(const char* keyfile) {
   EVP_PKEY* key = 0;
@@ -173,6 +229,74 @@ static EVP_PKEY* load_or_create_key(const char* keyfile) {
     fclose(f);
   }
   return key;
+}
+
+/* Certificado X.509v3 autoassinado em memoria envolvendo a mesma chave RSA
+ * do adbkey, no formato esperado pelo adbd em conexoes TLS 1.3 (A_STLS). */
+static X509* make_client_cert(EVP_PKEY* key) {
+  X509* cert = X509_new();
+  if (!cert) return 0;
+  X509_set_version(cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+  X509_gmtime_adj(X509_get_notBefore(cert), -86400L);
+  X509_gmtime_adj(X509_get_notAfter(cert), 315360000L); /* 10 anos */
+  X509_set_pubkey(cert, key);
+
+  X509_NAME* name = X509_get_subject_name(cert);
+  X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (const unsigned char*)"US", -1, -1, 0);
+  X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (const unsigned char*)"Visor", -1, -1, 0);
+  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)"visor@ps5", -1, -1, 0);
+  X509_set_issuer_name(cert, name);
+
+  if (!X509_sign(cert, key, EVP_sha256())) {
+    X509_free(cert);
+    return 0;
+  }
+  return cert;
+}
+
+static int upgrade_to_tls(adb_t* a, EVP_PKEY* key) {
+  X509* cert = make_client_cert(key);
+  if (!cert) {
+    set_err(a, ADB_ERR_TLS_FAILED, "falha ao criar certificado TLS");
+    return -1;
+  }
+
+  a->ssl_ctx = SSL_CTX_new(TLS_client_method());
+  if (!a->ssl_ctx) {
+    X509_free(cert);
+    set_err(a, ADB_ERR_TLS_FAILED, "falha ao iniciar OpenSSL");
+    return -1;
+  }
+  SSL_CTX_set_min_proto_version(a->ssl_ctx, TLS1_3_VERSION);
+  SSL_CTX_set_max_proto_version(a->ssl_ctx, TLS1_3_VERSION);
+  SSL_CTX_set_verify(a->ssl_ctx, SSL_VERIFY_NONE, 0);
+
+  int ok = SSL_CTX_use_certificate(a->ssl_ctx, cert) == 1 &&
+           SSL_CTX_use_PrivateKey(a->ssl_ctx, key) == 1;
+  X509_free(cert);
+  if (!ok) {
+    set_err(a, ADB_ERR_TLS_FAILED, "falha ao configurar chave TLS");
+    return -1;
+  }
+
+  a->ssl = SSL_new(a->ssl_ctx);
+  if (!a->ssl || SSL_set_fd(a->ssl, a->fd) != 1) {
+    set_err(a, ADB_ERR_TLS_FAILED, "falha ao associar socket TLS");
+    return -1;
+  }
+
+  ERR_clear_error();
+  if (SSL_connect(a->ssl) != 1) {
+    if (is_tls_cert_rejected(ERR_get_error())) {
+      set_err(a, ADB_ERR_TLS_UNPAIRED, "chave TLS recusada pelo headset");
+    } else {
+      set_err(a, ADB_ERR_TLS_FAILED, "falha no handshake TLS com o headset");
+    }
+    return -1;
+  }
+  a->used_tls = 1;
+  return 0;
 }
 
 /* O adbd espera PKCS#1 v1.5 com o token no lugar do digest SHA-1. O padding
@@ -239,26 +363,57 @@ static int encode_pubkey(EVP_PKEY* key, char* out) {
   return len;
 }
 
+/* Extrai ro.product.model=<valor> do banner A_CNXN enviado pelo adbd. */
+static void parse_cnxn_banner(adb_t* a, const uint8_t* data, uint32_t len) {
+  char buf[512];
+  size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+  memcpy(buf, data, n);
+  buf[n] = 0;
+  const char* p = strstr(buf, "ro.product.model=");
+  if (!p) return;
+  p += strlen("ro.product.model=");
+  const char* end = strchr(p, ';');
+  size_t mlen = end ? (size_t)(end - p) : strlen(p);
+  if (mlen >= sizeof(a->model)) mlen = sizeof(a->model) - 1;
+  memcpy(a->model, p, mlen);
+  a->model[mlen] = 0;
+}
+
 static int tcp_connect(adb_t* a, const char* host, int port) {
   struct sockaddr_in sa = {0};
   struct pollfd pfd;
   int one = 1, err = 0;
   socklen_t errlen = sizeof(err);
 
+  if (port < 1 || port > 65535) {
+    set_err(a, ADB_ERR_INVALID_HOST, "porta invalida: %d", port);
+    return -1;
+  }
   sa.sin_family = AF_INET;
   sa.sin_port = htons((uint16_t)port);
   if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
-    set_err(a, "IP invalido: %s", host);
+    set_err(a, ADB_ERR_INVALID_HOST, "IP invalido: %s", host);
     return -1;
   }
   a->fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (a->fd < 0) {
+    set_err(a, ADB_ERR_IO, "falha ao abrir socket");
+    return -1;
+  }
   fcntl(a->fd, F_SETFL, fcntl(a->fd, F_GETFL) | O_NONBLOCK);
   connect(a->fd, (struct sockaddr*)&sa, sizeof(sa));
   pfd.fd = a->fd;
   pfd.events = POLLOUT;
-  if (poll(&pfd, 1, 4000) != 1 ||
-      getsockopt(a->fd, SOL_SOCKET, SO_ERROR, &err, &errlen) || err) {
-    set_err(a, "sem resposta de %s:%d", host, port);
+  int pr = poll(&pfd, 1, 4000);
+  if (pr != 1) {
+    set_err(a, ADB_ERR_CONNECT_TIMEOUT, "sem resposta de %s:%d", host, port);
+    return -1;
+  }
+  if (getsockopt(a->fd, SOL_SOCKET, SO_ERROR, &err, &errlen) || err) {
+    if (err == ECONNREFUSED)
+      set_err(a, ADB_ERR_CONNECT_REFUSED, "porta %d fechada em %s", port, host);
+    else
+      set_err(a, ADB_ERR_CONNECT_TIMEOUT, "sem resposta de %s:%d", host, port);
     return -1;
   }
   fcntl(a->fd, F_SETFL, fcntl(a->fd, F_GETFL) & ~O_NONBLOCK);
@@ -277,24 +432,36 @@ int adb_connect(adb_t* a, const char* host, int port, const char* keyfile,
 
   if (tcp_connect(a, host, port)) return -1;
   if (!(key = load_or_create_key(keyfile))) {
-    set_err(a, "nao consegui criar a chave em %s", keyfile);
+    set_err(a, ADB_ERR_IO, "nao consegui criar a chave em %s", keyfile);
     return -1;
   }
   if (send_msg(a, A_CNXN, A_VERSION, MAX_PAYLOAD, banner, sizeof(banner)))
     goto out;
 
   for (;;) {
-    if (recv_msg(a, &m)) goto out;
+    if (recv_msg(a, &m)) {
+      /* Em TLS 1.3 o alerta de certificado recusado pode chegar no 1o read. */
+      if (a->used_tls && a->err_code == ADB_ERR_DISCONNECTED)
+        set_err(a, ADB_ERR_TLS_UNPAIRED, "chave TLS recusada pelo headset");
+      goto out;
+    }
     if (m.cmd == A_CNXN) {
       a->max_payload = m.arg1 < MAX_PAYLOAD ? m.arg1 : MAX_PAYLOAD;
+      parse_cnxn_banner(a, a->payload, m.len);
       rc = 0;
       goto out;
+    }
+    if (m.cmd == A_STLS && !a->used_tls) {
+      /* Depuracao sem fio (Android 11+/Quest Auto-ADB): sobe para TLS 1.3. */
+      if (send_msg(a, A_STLS, A_STLS_VERSION, 0, 0, 0)) goto out;
+      if (upgrade_to_tls(a, key)) goto out;
+      continue;
     }
     if (m.cmd != A_AUTH || m.arg0 != AUTH_TOKEN) continue;
     if (!signed_once) {
       signed_once = 1;
       if (sign_token(key, a->payload, m.len, sig)) {
-        set_err(a, "falha ao assinar o token");
+        set_err(a, ADB_ERR_IO, "falha ao assinar o token");
         goto out;
       }
       if (send_msg(a, A_AUTH, AUTH_SIGNATURE, 0, sig, sizeof(sig))) goto out;
@@ -337,6 +504,29 @@ int adb_open(adb_t* a, const char* service) {
   return id;
 }
 
+int adb_shell_line(adb_t* a, const char* cmd, char* out, size_t out_len) {
+  char svc[256];
+  if (!out || out_len < 2) return -1;
+  out[0] = 0;
+  snprintf(svc, sizeof(svc), "shell:%s", cmd);
+  int st = adb_open(a, svc);
+  if (st < 0) return -1;
+  size_t pos = 0;
+  while (pos + 1 < out_len) {
+    int n = adb_read(a, st, out + pos, out_len - 1 - pos);
+    if (n <= 0) break;
+    pos += (size_t)n;
+  }
+  out[pos] = 0;
+  adb_close(a, st);
+  /* Fica so com a primeira linha, sem CR/LF nem espacos finais. */
+  char* nl = strpbrk(out, "\r\n");
+  if (nl) *nl = 0;
+  size_t l = strlen(out);
+  while (l > 0 && (out[l - 1] == ' ' || out[l - 1] == '\t')) out[--l] = 0;
+  return 0;
+}
+
 size_t adb_drain(adb_t* a, int stream, void* buf, size_t len) {
   stream_t* s = &a->streams[stream];
   size_t n = s->len - s->off;
@@ -360,7 +550,7 @@ int adb_read_full(adb_t* a, int stream, void* buf, size_t len) {
   while (len) {
     int n = adb_read(a, stream, p, len);
     if (n <= 0) {
-      if (!n) set_err(a, "o aparelho fechou a transmissao");
+      if (!n) set_err(a, ADB_ERR_DISCONNECTED, "o aparelho fechou a transmissao");
       return -1;
     }
     p += n;
@@ -413,11 +603,11 @@ int adb_push(adb_t* a, const char* local, const char* remote) {
   size_t n;
 
   if (!f) {
-    set_err(a, "arquivo ausente: %s", local);
+    set_err(a, ADB_ERR_IO, "arquivo ausente: %s", local);
     return -1;
   }
   if ((st = adb_open(a, "sync:")) < 0) {
-    set_err(a, "o aparelho recusou o envio de arquivo");
+    set_err(a, ADB_ERR_IO, "o aparelho recusou o envio de arquivo");
     fclose(f);
     return -1;
   }
@@ -428,7 +618,7 @@ int adb_push(adb_t* a, const char* local, const char* remote) {
   if (sync_req(a, st, "DONE", 0, (uint32_t)time(0))) goto out;
   if (adb_read_full(a, st, resp, 8)) goto out;
   if (memcmp(resp, "OKAY", 4)) {
-    set_err(a, "o aparelho rejeitou o arquivo");
+    set_err(a, ADB_ERR_IO, "o aparelho rejeitou o arquivo");
     goto out;
   }
   sync_req(a, st, "QUIT", 0, 0);

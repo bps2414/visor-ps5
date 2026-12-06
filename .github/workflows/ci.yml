@@ -36,7 +36,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/visor.elf
+          files: |
+            dist/visor.elf
+            tools/visor-prep.bat
+            tools/visor-prep.ps1
+            tools/visor-prep.sh
 
 permissions:
   contents: write

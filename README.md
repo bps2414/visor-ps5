@@ -23,7 +23,10 @@ Visor is a PS5 homebrew that mirrors a Quest 2 headset to the TV. The PS5 talks
 to the headset directly over Wi-Fi: no PC in the middle and nothing to install
 on the Quest.
 
-- Finds headsets on the network by itself
+- Finds headsets on the network automatically (port 5555, custom ports, and mDNS / Auto-ADB over TLS)
+- Links and saves your headsets with model name and live status (plus optional auto-connect on startup)
+- Manual IP & port entry straight from the controller
+- One-click PC helper (`tools/visor-prep.bat` / `.ps1` / `.sh`) to enable Wi-Fi ADB over USB and register the headset on the PS5
 - One eye, cropped to 16:9, instead of the raw double image
 - Quality presets (resolution, bitrate, frame rate) or manual values, H.264 or H.265
 - Live reframing with the D-pad while watching
@@ -34,12 +37,10 @@ on the Quest.
 
 - A jailbroken PS5 with an ELF loader listening on port 9021 (every current
   jailbreak has one). Nothing else: no websrv, no Homebrew Launcher.
-- A Quest 2 in developer mode with ADB over Wi-Fi turned on. This needs a USB
-  cable and a computer once per headset reboot:
-
-  ```
-  adb tcpip 5555
-  ```
+- A Quest 2 in developer mode with ADB over Wi-Fi enabled. You can use:
+  - **An Auto-ADB / Wireless Debugging setup** on the headset (Visor discovers it via mDNS or a custom port), **or**
+  - **The PC prep script** (`tools/visor-prep.bat` on Windows or `bash tools/visor-prep.sh` on Linux/macOS): plug the Quest in over USB and run it — it locates `adb` (or downloads Platform-Tools), enables port `5555`, verifies Wi-Fi reachability, and registers the headset on your PS5.
+  - Or manually: `adb tcpip 5555`.
 
 - PS5 and headset on the same network.
 
@@ -69,6 +70,8 @@ debugging. Tick "Always allow".
 | Screen | Button | Action |
 | --- | --- | --- |
 | Menus | D-pad / Cross / Circle | Move / select / back |
+| Home | Square (on saved headset) | Edit IP/port or forget headset |
+| IP & port | Triangle | Reset port to 5555 |
 | Watching | Options | Show or hide stats and hints |
 | Watching | D-pad | Reframe the picture |
 | Watching | L1 / R1 | Zoom out / in |
@@ -88,10 +91,11 @@ the headset.
 
 ## How it works
 
-Visor carries a small ADB client. It connects to the headset on port 5555,
-pushes the [scrcpy](https://github.com/Genymobile/scrcpy) server, starts it
-with the chosen crop and quality, and decodes the video stream with FFmpeg into
-an SDL2 texture. The UI is RmlUi.
+Visor carries its own ADB client (plain TCP and TLS 1.3 via `A_STLS`) with
+hybrid discovery (mDNS + saved endpoints + port 5555 scan). It connects to the
+headset, pushes the [scrcpy](https://github.com/Genymobile/scrcpy) server,
+starts it with the chosen crop and quality, and decodes the video stream with
+FFmpeg into an SDL2 texture. The UI is RmlUi.
 
 The app is launched as a regular PS5 application by the homebrew loader from
 [websrv](https://github.com/ps5-payload-dev/websrv), built into `visor.elf`.

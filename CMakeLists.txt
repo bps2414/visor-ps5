@@ -9,10 +9,10 @@ find_package(RmlUi REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FREETYPE2 REQUIRED IMPORTED_TARGET freetype2)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
-pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET libcrypto)
+pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
 pkg_check_modules(SDL2_IMAGE REQUIRED IMPORTED_TARGET SDL2_image)
 
-add_library(core STATIC src/adb.c src/session.cpp)
+add_library(core STATIC src/adb.c src/discovery.cpp src/session.cpp)
 target_link_libraries(core PUBLIC SDL2::SDL2 PkgConfig::FFMPEG PkgConfig::OPENSSL)
 
 # No PS5 o app vai embutido no visor.elf (o launcher), entao muda de nome.
